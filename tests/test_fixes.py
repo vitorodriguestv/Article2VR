@@ -6,6 +6,7 @@ Run: .venv\\Scripts\\python.exe tests\\test_fixes.py [part of a test name]
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -253,9 +254,15 @@ def test_pdf_and_theme():
     try:
         w.current_article = art("Paper", "<p>PDF text</p>")
         w._render_reader_mode(); pump(lambda: False, 1.0)
-        done = []
+        done, seen, layout = [], [], w._pdf_layout
+        look = lambda: w.reader_view.page().runJavaScript(  # noqa: E731
+            "getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()", seen.append)
+        w._pdf_layout = lambda: (look(), layout())[1]     # asked for just before printing
         w._run_pdf_export(notify=False, done_cb=lambda: done.append(1))
-        assert pump(lambda: done) and (out / "Paper.pdf").read_bytes()[:4] == b"%PDF"
+        assert pump(lambda: done)
+        look(); pump(lambda: len(seen) > 1)
+        assert seen == [rt.THEMES["White"]["bg"], rt.THEMES["Sepia"]["bg"]], seen
+        assert (out / "Paper.pdf").read_bytes()[:4] == b"%PDF"
         assert w._save_pdf(b"", out / "x.pdf", None) and w._save_pdf(b"%PDF", out / "no" / "x.pdf", None)
     finally:
         end(w)
@@ -317,6 +324,91 @@ def test_batch_error_is_shown():
         assert pump(lambda: rows(w)[0].startswith("Error"), 30) and "disk full" in rows(w)[0]
     finally:
         end(w)
+
+
+def test_no_files_of_this_pc():
+    bad = ["/C:/s.png", "\\\\C:\\s.png", "../../s.png", "a/../../s.png", "%2e%2e/s.png", "..\\s.png", "file:///C:/s.png", "%2FC:/s.png", "c:s.png"]
+    for u in bad:
+        assert not rt._safe_url(u, picture=True), u
+        assert "s.png" not in rt.sanitize_article_html(f'<img src="{u}"><svg><image href="{u}"/></svg><a href="{u}">x</a>'), u
+        assert "s.png'" not in rt.build_obsidian_preview_html(f"![x]({u})"), u
+    for u in ("attachments/a b/1.png", "https://x.org/a/../b.png", "#part", "a..b.png"):
+        assert rt._safe_url(u, picture=True), u
+    base = TMP / "note's"; (base / "attachments").mkdir(parents=True); (base / "attachments" / "it's.png").write_bytes(PNG)
+    (TMP / "s.png").write_bytes(PNG)
+    page_ = rt.build_obsidian_preview_html("![[attachments/it's.png]]\n\n![[../s.png]]", base_dir=str(base))
+    assert "it%27s.png" in page_ or "it's.png" in page_
+    assert "src='file:" in page_ and "src=''" in page_ and "src='../s.png" not in page_
+
+
+def test_both_keeps_its_own_article():
+    w, db, out = window(optimize_images=False)
+    try:
+        first, second = art("First", f"<p>1</p><img src='{URL}/slow.png'>"), art("Second", "<p>2</p>")
+        apart, real = [], w._export_batch_pdf
+        w._export_batch_pdf = lambda a, h, d: (apart.append(a), real(a, h, d))[1]
+        w._notify_export_saved = lambda *a: None
+        w.current_article = first
+        GATE.clear(); w._export_both_clicked(); pump(lambda: False, 0.4)
+        w.current_article = second
+        GATE.set()
+        assert pump(lambda: (out / "First.pdf").exists(), 30) and apart == [first] and not (out / "Second.pdf").exists()
+        assert pump(lambda: not w._pdf_jobs) and not list(paths.CACHE_DIR.glob("batch_pdf*"))
+        # opened another one in the moment before printing
+        w._run_pdf_export(notify=False); w.current_article = first
+        assert pump(lambda: (out / "Second.pdf").exists(), 30) and apart == [first, second]
+        # a failed Markdown makes no PDF
+        w._start_md_worker = lambda a, b, saved: saved(None, "", None, "disk full")
+        n = len(list(out.glob("*.pdf"))); w._export_both_clicked(); pump(lambda: False, 1.0)
+        assert len(list(out.glob("*.pdf"))) == n
+        # an answer that comes after the window closed
+        late = []; w._start_md_worker = lambda a, b, saved: late.append(saved)
+        w._run_markdown_export(notify=True, done_cb=lambda: late.append("no")); pump(lambda: late)
+    finally:
+        GATE.set(); end(w)
+    late[0](out / "x.md", "x", None, "")
+    assert len(late) == 1 and not (paths.CACHE_DIR / "obsidian_preview.html").exists()
+
+
+def test_stop_cuts_the_pdf():
+    w, db, out = window(download_images=False)
+    try:
+        add(w, ["p1"], "Both (MD + PDF)")
+        w._start_batch()
+        assert pump(lambda: w._batch_pdf, 30)
+        w._stop_batch()
+        assert rows(w) == ["Queued"] and w._batch_active is None and not w._pdf_jobs
+        pump(lambda: False, 1.5)
+        assert not list(out.glob("*.pdf")) and rows(w) == ["Queued"]
+        w._start_batch()
+        assert pump(lambda: rows(w) == ["Done"], 30)
+        assert len(list(out.glob("*.pdf"))) == 1 and len(list(out.glob("*.md"))) == 1, "the Markdown is written once"
+    finally:
+        end(w)
+
+
+def test_stop_then_start_with_one_item():
+    w, db, out = window(download_images=False)
+    try:
+        add(w, ["slow1"], "Obsidian MD")
+        GATE.clear(); w._start_batch(); pump(lambda: False, 0.3)
+        w._stop_batch(); w._start_batch()
+        assert w._batch_running
+        GATE.set()
+        assert pump(lambda: rows(w) == ["Done"], 30) and len(list(out.glob("*.md"))) == 1
+    finally:
+        GATE.set(); end(w)
+
+
+def test_stuck_job_does_not_crash_the_exit():
+    code = ("import sys,time; sys.path.insert(0, sys.argv[1])\n"
+            "from PySide6.QtCore import QCoreApplication, QThread\n"
+            "from Article2VR.ui.widgets import stop_thread\n"
+            "class T(QThread):\n    def run(self): time.sleep(6)\n"
+            "def main():\n    app = QCoreApplication([]); t = T(); t.start(); stop_thread(t, 50); print('end')\n"
+            "main(); sys.exit(0)\n")
+    r = subprocess.run([sys.executable, "-c", code, str(HERE.parent)], capture_output=True, text=True, timeout=40)
+    assert r.returncode == 0 and "end" in r.stdout, (r.returncode, r.stderr[-300:])
 
 
 def test_close_while_fetching():

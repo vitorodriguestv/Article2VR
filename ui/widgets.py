@@ -1,4 +1,7 @@
 from __future__ import annotations
+import atexit
+import os
+import sys
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -96,6 +99,15 @@ class FindBar(QFrame):
 _STILL_RUNNING: set = set()
 
 
+def _leave_at_once() -> None:
+    """At the end of the program: a job still stuck on a slow site would crash Python's own clean-up, so skip that."""
+    if any(t.isRunning() for t in _STILL_RUNNING):
+        for s in (sys.stdout, sys.stderr):
+            if s is not None:
+                s.flush()
+        os._exit(0)
+
+
 def stop_thread(thread, wait_ms: int = 3000) -> None:
     """Ask a background job to stop and wait a little. One that is stuck on a slow site is let go: it keeps no window,
     its answer is ignored, and it is not destroyed while it runs (that would crash the app)."""
@@ -105,6 +117,11 @@ def stop_thread(thread, wait_ms: int = 3000) -> None:
     thread.blockSignals(True)
     if not thread.wait(wait_ms):
         thread.setParent(None)
+        for t in [t for t in _STILL_RUNNING if t.isFinished()]:
+            _STILL_RUNNING.discard(t)
+        if not _STILL_RUNNING:
+            atexit.unregister(_leave_at_once)
+            atexit.register(_leave_at_once)
         _STILL_RUNNING.add(thread)
 
 

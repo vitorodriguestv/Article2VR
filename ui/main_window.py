@@ -216,7 +216,9 @@ class MainWindow(QMainWindow):
         self._batch_paused: bool = False
         self._batch_active: dict[str, Any] | None = None  # the item in work; one at a time, also after Stop and Start
         self._batch_worker: QThread | None = None
-        self._batch_pdf: dict[str, Any] | None = None
+        self._batch_pdf = None          # stops the PDF of the queue item being done
+        self._pdf_jobs: list = []       # what stops each PDF made in a page of its own
+        self._pdf_no: int = 0
 
         self.setWindowTitle(APP_NAME)
         icon_path = ASSETS_DIR / "app_icon.png"
@@ -238,7 +240,7 @@ class MainWindow(QMainWindow):
             self._log("Downloading open-source offline fonts into assets/fonts/...")
             self._font_boot = SilentFontBootstrap(self)
             self._font_boot.finished_fonts.connect(
-                lambda n: self._log(f"Offline fonts ready ({n}/{len(FONT_NAMES)} installed).")
+                lambda n: None if self._shut_down else self._log(f"Offline fonts ready ({n}/{len(FONT_NAMES)} installed).")
             )
             self._font_boot.start()
 
@@ -741,6 +743,8 @@ class MainWindow(QMainWindow):
         self._shut_down = True
         self._batch_running = False
         self._batch_paused = False
+        for cancel in list(self._pdf_jobs):
+            cancel()
         for t in [*self._old_threads, self._font_boot]:
             if t is not None and t.isRunning():
                 t.requestInterruption()
@@ -772,10 +776,8 @@ class MainWindow(QMainWindow):
                     self.db.set_ui_state("window_geometry", bytes(self.saveGeometry().toBase64()).decode("ascii"))
             self.db.set_ui_state("h_splitter_sizes", self.h_splitter.sizes())
             self.db.set_ui_state("history_v_splitter_sizes", self.history_v_splitter.sizes())
-            for tmp in ("reader_preview.html", "obsidian_preview.html"):
-                p = CACHE_DIR / tmp
-                if p.exists():
-                    p.unlink(missing_ok=True)
+            for p in (CACHE_DIR / "reader_preview.html", CACHE_DIR / "obsidian_preview.html", *CACHE_DIR.glob("batch_pdf*.html")):
+                p.unlink(missing_ok=True)
         except Exception as _e:
             errlog.log("ui/main_window.py:MainWindow.closeEvent", _e)
 
@@ -1178,6 +1180,8 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage("Saving Markdown and pictures...")
 
         def _saved(out_path, md_text, stats, error):
+            if self._shut_down:
+                return
             self._exporting = False
             if error:
                 self._log(f"Markdown export error: {error}")
@@ -1207,8 +1211,8 @@ class MainWindow(QMainWindow):
                     if notify:
                         self._notify_export_saved("Markdown Exported", out_path)
                 self._update_report_view()
-            if done_cb:
-                done_cb()
+                if done_cb:
+                    done_cb()
 
         def _cb(html_body):
             if self._shut_down:
@@ -1267,7 +1271,7 @@ class MainWindow(QMainWindow):
         """PDF of what Reader Mode shows, highlights included."""
         if not self.current_article:
             return
-        history_id = self.current_history_id
+        article, history_id = self.current_article, self.current_history_id
 
         def _failed(why: str) -> None:
             self._log(f"PDF export error: {why}")
@@ -1276,7 +1280,7 @@ class MainWindow(QMainWindow):
                 done_cb()
 
         try:
-            target = self._pdf_target(self.current_article)
+            target = self._pdf_target(article)
         except OSError as exc:
             _failed(str(exc))
             return
@@ -1314,13 +1318,35 @@ class MainWindow(QMainWindow):
                 done_cb()
 
         def _print() -> None:
-            if not self._shut_down:
+            if self._shut_down:
+                return
+            if self.current_article is not article:  # another article was opened in between
+                if need_swap:
+                    _theme(orig_theme)
+                self._export_pdf_apart(article, history_id, notify)
+            else:
                 self.reader_view.page().printToPdf(_after_pdf, self._pdf_layout())
 
         QTimer.singleShot(120 if need_swap else 10, _print)
 
-    def _export_batch_pdf(self, article: ArticleData, history_id: int, done) -> None:
-        """PDF of one queue item, in a page of its own: Reader Mode stays as it is. done(state, text): 'ok', 'skipped' or 'error'."""
+    def _export_pdf_apart(self, article: ArticleData, history_id: int | None, notify: bool) -> None:
+        """PDF of an article that is no longer the one in Reader Mode."""
+        def _done(state: str, text: str) -> None:
+            if state == "error":
+                self._log(f"PDF export error: {text}")
+                QMessageBox.warning(self, "Export Error", f"The PDF was not saved: {text}")
+            elif state == "ok":
+                self.status_bar.showMessage(f"Saved PDF: {text}", 5000)
+                if notify:
+                    self._notify_export_saved("PDF Exported", Path(str(self.settings.get("output_dir", "."))) / text)
+            else:
+                self.status_bar.showMessage("PDF skipped: the file already exists.", 5000)
+
+        self._export_batch_pdf(article, history_id, _done)
+
+    def _export_batch_pdf(self, article: ArticleData, history_id: int | None, done):
+        """PDF in a page of its own: Reader Mode stays as it is. done(state, text): 'ok', 'skipped', 'error' or 'stopped'.
+        Returns what stops it, or None when it ended at once."""
         try:
             target = self._pdf_target(article)
             if target is None:
@@ -1328,7 +1354,8 @@ class MainWindow(QMainWindow):
                 return
             site_sels = [r["selector"] for r in self.db.get_site_rules(domain=article.domain, enabled_only=True)]
             look = {**self.settings, "reader_theme": str(self.settings.get("pdf_theme", "Warm Paper"))}
-            src = CACHE_DIR / "batch_pdf.html"
+            self._pdf_no += 1
+            src = CACHE_DIR / f"batch_pdf_{self._pdf_no}.html"
             src.write_text(build_article_html(article, look, site_sels), encoding="utf-8")
         except OSError as exc:
             done("error", str(exc))
@@ -1339,19 +1366,23 @@ class MainWindow(QMainWindow):
             QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
         ):
             page.settings().setAttribute(attr, True)
-        job = {"page": page, "ended": False, "printing": False}
-        self._batch_pdf = job
+        job = {"ended": False, "printing": False}
 
         def _end(state: str, text: str) -> None:
             if job["ended"]:
                 return
             job["ended"] = True
-            self._batch_pdf = None
-            if self._shut_down:
-                return
+            self._pdf_jobs.remove(_cancel)
+            page.triggerAction(QWebEnginePage.WebAction.Stop)
             page.deleteLater()
             src.unlink(missing_ok=True)
-            done(state, text)
+            if not self._shut_down:
+                done(state, text)
+
+        def _cancel() -> None:
+            _end("stopped", "")
+
+        self._pdf_jobs.append(_cancel)
 
         def _printed(data) -> None:
             if job["ended"] or self._shut_down:
@@ -1368,12 +1399,21 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(45000, _print)
         QTimer.singleShot(90000, lambda: _end("error", "the PDF took too long"))
         page.load(QUrl.fromLocalFile(str(src.resolve())))
+        return _cancel
 
     def _export_both_clicked(self) -> None:
         if not self.current_article:
             QMessageBox.information(self, "Export Both", "Fetch an article first.")
             return
-        self._run_markdown_export(notify=False, done_cb=lambda: self._run_pdf_export(notify=True))
+        article, history_id = self.current_article, self.current_history_id
+
+        def _pdf() -> None:
+            if self.current_article is article:
+                self._run_pdf_export(notify=True)
+            else:
+                self._export_pdf_apart(article, history_id, True)
+
+        self._run_markdown_export(notify=False, done_cb=_pdf)
 
     # ------------------------------------------------------------------ Batch Queue
     def _import_batch_txt(self) -> None:
@@ -1403,7 +1443,8 @@ class MainWindow(QMainWindow):
         self._log(f"Added {len(lines)} URL(s) to Batch Queue.")
 
     def _start_batch(self) -> None:
-        if self._batch_running or not any(it["status"] == "Queued" for it in self._batch_items):
+        stopping = self._batch_active is not None and self._batch_active["stopped"]  # goes back to Queued in a moment
+        if self._batch_running or not (stopping or any(it["status"] == "Queued" for it in self._batch_items)):
             return
         self._batch_running = True
         self._batch_paused = False
@@ -1427,6 +1468,8 @@ class MainWindow(QMainWindow):
             self._batch_active["stopped"] = True  # back to Queued as soon as its job lets go
             if self._batch_worker is not None and self._batch_worker.isRunning():
                 self._batch_worker.requestInterruption()
+            if self._batch_pdf is not None:
+                self._batch_pdf()
         self.setWindowTitle(APP_NAME)
         self.status_bar.showMessage("Batch stopped.", 3000)
 
@@ -1481,7 +1524,7 @@ class MainWindow(QMainWindow):
             nxt["status"] = status
             self._batch_cell(nxt, 3, text)
             self._batch_cell(nxt, 4, ", ".join(outputs))
-            self._batch_active = self._batch_worker = None
+            self._batch_active = self._batch_worker = self._batch_pdf = None
             self._reload_history_table()
             QTimer.singleShot(150, self._process_next_batch_item)
 
@@ -1506,6 +1549,10 @@ class MainWindow(QMainWindow):
             )
 
             def _pdf_done(state: str, text: str) -> None:
+                if state == "stopped":
+                    outputs.clear()
+                    _end("Queued", "Queued")
+                    return
                 if state == "error":
                     _end("Error", f"Error: {text[:60]}")
                     return
@@ -1514,7 +1561,7 @@ class MainWindow(QMainWindow):
 
             def _pdf() -> None:
                 if fmt in ("Styled PDF", "Both (MD + PDF)"):
-                    self._export_batch_pdf(article, hid, _pdf_done)
+                    self._batch_pdf = self._export_batch_pdf(article, hid, _pdf_done)
                 else:
                     _end("Done", "Done")
 
@@ -1528,6 +1575,7 @@ class MainWindow(QMainWindow):
                     outputs.append("MD skipped")
                 else:
                     outputs.append(path.name)
+                    nxt["md"] = path.name  # stopped before the PDF: the next start does not write the Markdown again
                     self.db.update_history_export(hid, md_path=str(path))
                 if nxt["stopped"] and fmt == "Both (MD + PDF)":
                     outputs.clear()
@@ -1535,7 +1583,10 @@ class MainWindow(QMainWindow):
                     return
                 _pdf()
 
-            if fmt in ("Obsidian MD", "Both (MD + PDF)"):
+            if nxt.get("md"):
+                outputs.append(nxt["md"])
+                _pdf()
+            elif fmt in ("Obsidian MD", "Both (MD + PDF)"):
                 self._batch_cell(nxt, 3, "Saving...")
                 self._batch_worker = self._start_md_worker(article, article.reader_html, _md_done)
             else:

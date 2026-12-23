@@ -411,11 +411,17 @@ class SettingsDialog(BaseDialog):
         self.btn_dl_fonts.setEnabled(False)
         self.btn_dl_fonts.setText("Downloading...")
         self._font_thread = FontDownloadThread(self)
-        self._font_thread.progress.connect(lambda p, m: self.lbl_fonts.setText(f"{m} ({p}%)"))
+        self._font_thread.progress.connect(self._on_fonts_progress)
         self._font_thread.done.connect(self._on_fonts_done)
         self._font_thread.start()
 
+    def _on_fonts_progress(self, pct: int, msg: str) -> None:
+        if self._font_thread is not None:  # None: the window was closed, a late message has nowhere to go
+            self.lbl_fonts.setText(f"{msg} ({pct}%)")
+
     def _on_fonts_done(self, ok: int, errs: list) -> None:
+        if self._font_thread is None:
+            return
         self.btn_dl_fonts.setEnabled(True)
         self.btn_dl_fonts.setText("Download / Refresh Offline Fonts")
         self.lbl_fonts.setText(f"Installed locally: {get_installed_fonts_count()} / {len(FONT_NAMES)}")

@@ -4,6 +4,7 @@ import json
 import re
 import secrets
 from typing import Any
+from urllib.parse import unquote
 
 from bs4 import BeautifulSoup, Comment
 
@@ -22,7 +23,9 @@ def _safe_url(url: str, picture: bool = False) -> bool:
     low = re.sub(r"[\x00-\x20\x7f]+", "", str(url)).lower()
     if low.startswith(("http://", "https://", "mailto:", "#")) or (picture and low.startswith("data:image/")):
         return True
-    return ":" not in low.split("/", 1)[0] and not low.startswith(("//", "\\\\"))  # a relative address
+    # A relative address, below the page's own folder: "/C:/x.png" and "../x.png" would reach other files on this PC.
+    rel = unquote(low).replace("\\", "/")
+    return ":" not in rel.split("/", 1)[0] and not rel.startswith("/") and ".." not in re.split(r"[/?#]", rel)
 
 
 def sanitize_article_html(raw: str) -> str:
@@ -815,10 +818,10 @@ def build_obsidian_preview_html(md_text: str, base_dir: str = "") -> str:
 
     def _resolve_wiki_img(rel: str) -> str:
         if base_dir:
-            p = (_Path(base_dir) / rel).resolve()
-            if p.exists():
+            p = (_Path(base_dir) / html.unescape(rel)).resolve()
+            if p.is_relative_to(_Path(base_dir).resolve()) and p.exists():
                 return p.as_uri()
-        return rel
+        return rel if _safe_url(html.unescape(rel), picture=True) else ""
 
     def _link(m) -> str:
         return f"<a href='{m.group(2)}'>{m.group(1)}</a>" if _safe_url(html.unescape(m.group(2))) else m.group(1)
@@ -834,7 +837,8 @@ def build_obsidian_preview_html(md_text: str, base_dir: str = "") -> str:
         # Standard Markdown images: ![alt](url)
         s = _re.sub(
             r"!\[([^\]]*)\]\(([^)]+)\)",
-            lambda m: f"<figure><img src='{m.group(2)}' alt='{m.group(1)}'></figure>",
+            lambda m: f"<figure><img src='{m.group(2)}' alt='{m.group(1)}'></figure>"
+            if _safe_url(html.unescape(m.group(2)), picture=True) else m.group(1),
             s,
         )
         # Links: [text](url)
