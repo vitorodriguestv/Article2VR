@@ -28,7 +28,7 @@ from Article2VR.core import APP_VERSION
 from Article2VR.core.db import AppDatabase
 from Article2VR.core.fonts import FONT_NAMES, download_all_fonts, get_installed_fonts_count
 from Article2VR.core.paths import APP_ROOT, PAGES_CACHE_DIR, create_shortcuts, open_path_in_explorer
-from Article2VR.ui.widgets import BaseDialog, SmartTableWidget, VisualTemplateBuilderDialog
+from Article2VR.ui.widgets import BaseDialog, SmartTableWidget, VisualTemplateBuilderDialog, stop_thread
 from Article2VR.core import errlog
 
 
@@ -37,7 +37,9 @@ class FontDownloadThread(QThread):
     done = Signal(int, list)
 
     def run(self) -> None:
-        ok, errs = download_all_fonts(progress_cb=lambda p, m: self.progress.emit(p, m))
+        ok, errs = download_all_fonts(
+            progress_cb=lambda p, m: self.progress.emit(p, m), cancel_check=self.isInterruptionRequested
+        )
         self.done.emit(ok, errs)
 
 
@@ -373,6 +375,12 @@ class SettingsDialog(BaseDialog):
         if path:
             self.edit_cookies_file.setText(path)
 
+    def done(self, result: int) -> None:
+        """Every way out of this window (Save, Cancel, X, Esc) stops a font download first."""
+        stop_thread(self._font_thread, 500)
+        self._font_thread = None
+        super().done(result)
+
     def _refresh_tpl_summary(self) -> None:
         if self._filename_mode == "url_slug":
             self.lbl_tpl_summary.setText("Keep original weblink name (URL slug)")
@@ -479,13 +487,21 @@ class SettingsDialog(BaseDialog):
     def _export_backup(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Export Backup JSON", "Article2VR_backup.json", "JSON (*.json)")
         if path:
-            self.db.export_backup_json(Path(path))
+            try:
+                self.db.export_backup_json(Path(path))
+            except OSError as exc:
+                QMessageBox.warning(self, "Backup", f"Could not save the backup:\n{exc}")
+                return
             QMessageBox.information(self, "Backup Exported", f"Saved backup to:\n{path}")
 
     def _import_backup(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Import Backup JSON", "", "JSON (*.json)")
         if path:
-            n_set, n_rules = self.db.import_backup_json(Path(path))
+            try:
+                n_set, n_rules = self.db.import_backup_json(Path(path))
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Backup", f"Could not read this backup. Nothing was changed.\n{exc}")
+                return
             QMessageBox.information(self, "Backup Imported", f"Imported {n_set} settings and {n_rules} site rules.")
             self.accept()
 

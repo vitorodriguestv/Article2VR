@@ -85,12 +85,13 @@ def create_shortcuts() -> list[str]:
         destinations.append(start_menu / "Article2VR.lnk")
 
     for lnk in destinations:
+        # The paths go as environment values, so an apostrophe or a $ in a folder name is never read as code.
         ps_lines = [
-            f'$s = (New-Object -COM WScript.Shell).CreateShortcut("{lnk}")',
-            f'$s.TargetPath = "{target}"',
-            f"$s.Arguments = '{args}'",
-            f'$s.WorkingDirectory = "{workdir}"',
-            f'$s.IconLocation = "{icon}"',
+            '$s = (New-Object -COM WScript.Shell).CreateShortcut($env:A2VR_LNK)',
+            '$s.TargetPath = $env:A2VR_TARGET',
+            '$s.Arguments = $env:A2VR_ARGS',
+            '$s.WorkingDirectory = $env:A2VR_WORKDIR',
+            '$s.IconLocation = $env:A2VR_ICON',
             '$s.Description = "Article2VR - Portable Web Article Reader & Exporter"',
             '$s.Save()',
         ]
@@ -100,6 +101,8 @@ def create_shortcuts() -> list[str]:
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
                 check=True,
                 creationflags=0x08000000,
+                env={**os.environ, "A2VR_LNK": str(lnk), "A2VR_TARGET": target, "A2VR_ARGS": args,
+                     "A2VR_WORKDIR": workdir, "A2VR_ICON": icon},
             )
             created.append(str(lnk))
         except Exception as _e:

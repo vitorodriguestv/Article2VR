@@ -5,7 +5,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QLockFile, QObject
+from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QObject
 from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox
 
 APPS_DIR = str(Path(__file__).resolve().parent.parent)
@@ -63,7 +63,10 @@ def main() -> int:
     db = AppDatabase()
     win = MainWindow(db, standalone=True)
     win.show()
-    return app.exec()
+    code = app.exec()
+    # The window asked Qt to delete its web pages first and the browser profile after them: do it now, in that order.
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    return code
 
 
 if __name__ == "__main__":

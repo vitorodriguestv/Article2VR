@@ -1,4 +1,5 @@
 from __future__ import annotations
+import hashlib
 import io
 import re
 from datetime import datetime
@@ -15,6 +16,8 @@ from Article2VR.core.fetcher import ArticleData, DEFAULT_HEADERS, extract_url_sl
 from Article2VR.core.paths import append_log
 
 INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+# Windows keeps these names for devices, also with an extension ("NUL.md" is thrown away).
+RESERVED_WIN_NAMES = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\s*(\.|$)", re.I)
 
 
 def sanitize_filename(name: str, max_len: int = 120) -> str:
@@ -22,12 +25,21 @@ def sanitize_filename(name: str, max_len: int = 120) -> str:
     cleaned = re.sub(r"\s+", " ", cleaned)
     if not cleaned:
         cleaned = "Untitled Article"
-    return cleaned[:max_len].strip()
+    cleaned = cleaned[:max_len].strip(" .") or "Untitled Article"
+    return f"_{cleaned}" if RESERVED_WIN_NAMES.match(cleaned) else cleaned
 
 
 def make_slug(text: str, max_len: int = 64) -> str:
     s = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "article").lower()).strip("-")
-    return (s[:max_len] or "article")
+    s = s[:max_len].strip("-") or "article"
+    return f"{s}-article" if RESERVED_WIN_NAMES.match(s) else s
+
+
+def attachments_slug(note_stem: str) -> str:
+    """The pictures folder of one note. The short code comes from the note's own name, so two notes never share a folder,
+    also when the titles are the same or have no Latin letters."""
+    code = hashlib.sha256(note_stem.lower().encode("utf-8")).hexdigest()[:6]
+    return f"{make_slug(note_stem, 56)}-{code}"
 
 
 def build_base_filename(article: ArticleData, settings: dict[str, Any]) -> str:
@@ -123,6 +135,8 @@ def html_to_markdown(
     flavor: str = "obsidian",
     output_dir: Path | None = None,
     download_assets: bool = False,
+    note_stem: str = "",
+    cancel_check=None,
 ) -> tuple[str, dict[str, Any]]:
     """Converts live post-zapped DOM HTML into Obsidian or Standard Markdown.
     Returns (markdown_text, stats_dict).
@@ -138,7 +152,8 @@ def html_to_markdown(
             # Replace with sentinel so markdownify doesn't escape ==
             mark.replace_with(f"A2VRHLSTART{txt}A2VRHLEND")
 
-    slug = make_slug(article.title)
+    slug = attachments_slug(note_stem or article.title)
+    placeholders: dict[str, str] = {}
     img_downloaded = 0
     img_failed = 0
     cover_local_rel = ""
@@ -159,6 +174,8 @@ def html_to_markdown(
 
         # Download body images
         for idx, img in enumerate(soup.find_all("img"), start=1):
+            if cancel_check and cancel_check():
+                raise InterruptedError("Export cancelled")
             src = (img.get("src") or "").strip()
             if not src or src.startswith("data:"):
                 continue
@@ -166,7 +183,10 @@ def html_to_markdown(
             if saved:
                 rel = f"attachments/{slug}/{saved.name}"
                 if flavor == "obsidian":
-                    img.replace_with(f"\n\nA2VRIMGSTART{rel}A2VRIMGEND\n\n")
+                    # Letters and digits only: the converter would write "img_01" as "img\\_01".
+                    token = f"A2VRIMG{idx}END"
+                    placeholders[token] = rel
+                    img.replace_with(f"\n\n{token}\n\n")
                 else:
                     img["src"] = rel
                 img_downloaded += 1
@@ -183,7 +203,9 @@ def html_to_markdown(
 
     # Restore Obsidian highlights and image wikilinks
     body_md = body_md.replace("A2VRHLSTART", "==").replace("A2VRHLEND", "==")
-    body_md = re.sub(r"A2VRIMGSTART(.+?)A2VRIMGEND", lambda m: f"![[{m.group(1)}]]", body_md)
+    body_md = re.sub(
+        r"A2VRIMG\d+END", lambda m: f"![[{placeholders[m.group(0)]}]]" if m.group(0) in placeholders else m.group(0), body_md
+    )
     body_md = re.sub(r"\n{3,}", "\n\n", body_md).strip()
 
     parts: list[str] = []
@@ -250,6 +272,7 @@ def export_markdown_file(
     post_zapped_html: str,
     settings: dict[str, Any],
     flavor: str = "obsidian",
+    cancel_check=None,
 ) -> tuple[Path | None, str, dict[str, Any]]:
     out_dir = Path(settings.get("output_dir", "."))
     base_name = build_base_filename(article, settings)
@@ -265,7 +288,11 @@ def export_markdown_file(
         flavor=flavor,
         output_dir=out_dir,
         download_assets=True,
+        note_stem=target.stem,
+        cancel_check=cancel_check,
     )
+    if cancel_check and cancel_check():
+        raise InterruptedError("Export cancelled")
     target.write_text(md_text, encoding="utf-8")
     return target, md_text, stats
 

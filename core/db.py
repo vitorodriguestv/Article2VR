@@ -342,7 +342,7 @@ class AppDatabase:
         "h1", "h2", "h3", "h4", "h5", "h6", "iframe", "video", "form", "button",
     }
 
-    def add_site_rule(self, domain: str, selector: str, note: str = "") -> bool:
+    def add_site_rule(self, domain: str, selector: str, note: str = "", enabled: bool = True) -> bool:
         now = datetime.now().strftime("%d-%m-%y %H:%M")
         domain = domain.lower().strip()
         selector = selector.strip()
@@ -354,9 +354,9 @@ class AppDatabase:
         def _w(conn):
             conn.execute(
                 """INSERT INTO site_rules(domain, selector, enabled, note, created_at)
-                   VALUES (?, ?, 1, ?, ?)
-                   ON CONFLICT(domain, selector) DO UPDATE SET enabled=1, note=excluded.note""",
-                (domain, selector, note, now),
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(domain, selector) DO UPDATE SET enabled=excluded.enabled, note=excluded.note""",
+                (domain, selector, 1 if enabled else 0, note, now),
             )
         self._run(_w)
         return True
@@ -410,15 +410,27 @@ class AppDatabase:
         out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def import_backup_json(self, in_path: Path) -> tuple[int, int]:
-        payload = json.loads(in_path.read_text(encoding="utf-8"))
-        settings = payload.get("settings", {})
-        if isinstance(settings, dict):
+        """Only settings the app knows, each with a value of the right kind. ValueError when the file is not a backup."""
+        payload = json.loads(in_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(payload, dict) or not ("settings" in payload or "site_rules" in payload):
+            raise ValueError("This file is not an Article2VR backup.")
+        raw = payload.get("settings")
+        settings = {k: v for k, v in raw.items() if self._valid_setting(k, v)} if isinstance(raw, dict) else {}
+        if settings:
             self.save_settings(settings)
-        rules = payload.get("site_rules", [])
+        rules = payload.get("site_rules")
         imported_rules = 0
-        if isinstance(rules, list):
-            for r in rules:
-                if r.get("domain") and r.get("selector"):
-                    self.add_site_rule(r["domain"], r["selector"], r.get("note", ""))
-                    imported_rules += 1
+        for r in rules if isinstance(rules, list) else []:
+            if not isinstance(r, dict) or not isinstance(r.get("domain"), str) or not isinstance(r.get("selector"), str):
+                continue
+            if self.add_site_rule(r["domain"], r["selector"], str(r.get("note") or ""), enabled=bool(r.get("enabled", 1))):
+                imported_rules += 1
         return len(settings), imported_rules
+
+    @staticmethod
+    def _valid_setting(key: str, value: Any) -> bool:
+        if key not in DEFAULT_SETTINGS or type(value) is not type(DEFAULT_SETTINGS[key]):
+            return False
+        if key == "output_presets":
+            return all(isinstance(p, dict) and isinstance(p.get("name"), str) and isinstance(p.get("path"), str) for p in value)
+        return True

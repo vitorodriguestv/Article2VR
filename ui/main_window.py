@@ -1,11 +1,12 @@
 from __future__ import annotations
 import json
 import re
+import secrets
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QByteArray, QEvent, QMarginsF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QByteArray, QDateTime, QEvent, QMarginsF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QPageLayout, QPageSize, QPixmap, QShortcut
 from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings, QWebEngineUrlRequestInterceptor
@@ -54,7 +55,7 @@ from Article2VR.core.paths import ASSETS_DIR, CACHE_DIR, LOGS_DIR, WEB_PROFILE_D
 from Article2VR.ui.reader_template import CONTENT_WIDTHS, LINE_HEIGHTS, THEMES, build_article_html, build_live_zapper_js, build_obsidian_preview_html
 from Article2VR.ui.settings_dialog import SettingsDialog
 from Article2VR.ui.styles import apply_dark_titlebar, build_stylesheet
-from Article2VR.ui.widgets import BaseDialog, FindBar, SmartTableWidget, TypographySidebar
+from Article2VR.ui.widgets import BaseDialog, FindBar, SmartTableWidget, TypographySidebar, stop_thread
 from Article2VR.core import errlog
 
 
@@ -130,17 +131,37 @@ class BatchFetchWorker(QThread):
 
     def run(self) -> None:
         try:
-            article = fetch_and_extract_article(self.url, self.settings, site_selectors=self.site_selectors)
+            article = fetch_and_extract_article(
+                self.url, self.settings, site_selectors=self.site_selectors, cancel_check=self.isInterruptionRequested
+            )
             self.finished_ok.emit(article)
         except Exception as exc:
             self.finished_err.emit(str(exc))
+
+
+class MarkdownExportWorker(QThread):
+    """Writes one note and downloads its pictures away from the window, so a slow site never freezes it."""
+    finished_export = Signal(object, str, object, str)  # path or None, text, numbers, error
+
+    def __init__(self, article: ArticleData, body_html: str, settings: dict[str, Any], parent=None) -> None:
+        super().__init__(parent)
+        self.article, self.body_html, self.settings = article, body_html, dict(settings)
+
+    def run(self) -> None:
+        try:
+            path, text, stats = export_markdown_file(
+                self.article, self.body_html, self.settings, flavor="obsidian", cancel_check=self.isInterruptionRequested
+            )
+            self.finished_export.emit(path, text, stats, "")
+        except Exception as exc:
+            self.finished_export.emit(None, "", {}, str(exc) or type(exc).__name__)
 
 
 class SilentFontBootstrap(QThread):
     finished_fonts = Signal(int)
 
     def run(self) -> None:
-        ok, _ = download_all_fonts()
+        ok, _ = download_all_fonts(cancel_check=self.isInterruptionRequested)
         self.finished_fonts.emit(ok)
 
 
@@ -168,6 +189,9 @@ class MainWindow(QMainWindow):
         self.last_export_stats: dict[str, Any] | None = None
         self._is_loading_live: bool = False
         self._old_threads: list[QThread] = []
+        self._font_boot: SilentFontBootstrap | None = None
+        self._reader_token: str = ""
+        self._exporting: bool = False
         self._last_clipboard_url: str = ""
 
         # Persistent Chromium profile for in-app paid site logins (e.g. jn.pt)
@@ -182,7 +206,7 @@ class MainWindow(QMainWindow):
         )
         self.net_interceptor = CookieAdInterceptor(self)
         self.net_interceptor.block_cookies = bool(self.settings.get("cookie_blocker_enabled", True))
-        self.net_interceptor.block_ads = bool(self.settings.get("cookie_blocker_enabled", True))
+        self.net_interceptor.block_ads = bool(self.settings.get("junk_blocker_enabled", True))
         self.web_profile.setUrlRequestInterceptor(self.net_interceptor)
         self._sync_cookies_file_to_chromium()
 
@@ -190,6 +214,9 @@ class MainWindow(QMainWindow):
         self._batch_items: list[dict[str, Any]] = []
         self._batch_running: bool = False
         self._batch_paused: bool = False
+        self._batch_active: dict[str, Any] | None = None  # the item in work; one at a time, also after Stop and Start
+        self._batch_worker: QThread | None = None
+        self._batch_pdf: dict[str, Any] | None = None
 
         self.setWindowTitle(APP_NAME)
         icon_path = ASSETS_DIR / "app_icon.png"
@@ -503,6 +530,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(bar)
 
         self.tbl_batch = SmartTableWidget(["URL", "Title", "Format", "Status", "Output"], "batch_tbl", self.db)
+        self.tbl_batch.setSortingEnabled(False)  # the queue runs in this order, and rows are found by number
         lay.addWidget(self.tbl_batch, 1)
 
         self.main_tabs.addTab(tab, "Batch Queue")
@@ -710,20 +738,26 @@ class MainWindow(QMainWindow):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return False
+        self._shut_down = True
         self._batch_running = False
         self._batch_paused = False
-        for t in list(self._old_threads):
-            t.wait(3000)
+        for t in [*self._old_threads, self._font_boot]:
+            if t is not None and t.isRunning():
+                t.requestInterruption()
+        for t in [*self._old_threads, self._font_boot]:
+            stop_thread(t, 3000)
+        self._old_threads.clear()
         self._save_ui_state()
-        if not self.standalone:
-            self._release_web_engine()
-        self._shut_down = True
+        self._release_web_engine()
         return True
 
     def _release_web_engine(self) -> None:
-        """Inside Hub2VR: delete the pages that use Article2VR's profile before the profile.
-        Qt warns and may lose browser data if the profile goes first."""
+        """Delete the pages that use Article2VR's profile before the profile.
+        Qt warns and may lose browser data (sign-ins) if the profile goes first."""
         try:
+            for dlg in list(self.live_page._popups):
+                dlg.close()
+                dlg.deleteLater()
             self.live_view.stop()
             self.live_view.deleteLater()  # also deletes its page and any sign-in pop-ups
             self.web_profile.deleteLater()  # queued after the view, so it goes last
@@ -758,6 +792,8 @@ class MainWindow(QMainWindow):
             self.btn_cookie_blk.blockSignals(True)
             self.btn_cookie_blk.setChecked(bool(self.settings.get("cookie_blocker_enabled", True)))
             self.btn_cookie_blk.blockSignals(False)
+            self.net_interceptor.block_cookies = bool(self.settings.get("cookie_blocker_enabled", True))
+            self.net_interceptor.block_ads = bool(self.settings.get("junk_blocker_enabled", True))
             self._sync_cookies_file_to_chromium()
             self._inject_live_zapper()
             if self.current_article:
@@ -858,6 +894,8 @@ class MainWindow(QMainWindow):
         self.live_view.page().runJavaScript(build_live_zapper_js(blocker_css, site_selectors=site_sels))
 
     def _extract_from_live_preview(self) -> None:
+        if self._shut_down:
+            return
         cur_url = self.live_view.url().toString()
         if not cur_url or cur_url.startswith("about:") or cur_url.startswith("data:"):
             return
@@ -865,7 +903,7 @@ class MainWindow(QMainWindow):
         site_sels = [r["selector"] for r in self.db.get_site_rules(domain=dom, enabled_only=True)]
 
         def _on_html(full_html: str) -> None:
-            if not full_html or len(str(full_html)) < 80:
+            if self._shut_down or not full_html or len(str(full_html)) < 80:
                 return
             try:
                 article = extract_article_from_html(str(full_html), cur_url, self.settings, site_selectors=site_sels)
@@ -918,6 +956,10 @@ class MainWindow(QMainWindow):
                 qc.setDomain(c.domain)
                 qc.setPath(c.path or "/")
                 qc.setSecure(bool(c.secure))
+                # Kept as the site set them: a page's own scripts must not read an HttpOnly sign-in cookie.
+                qc.setHttpOnly(bool(c.has_nonstandard_attr("HttpOnly")))
+                if c.expires and c.expires > datetime.now().timestamp():
+                    qc.setExpirationDate(QDateTime.fromSecsSinceEpoch(int(c.expires)))
                 store.setCookie(qc)
                 count += 1
             if count:
@@ -929,16 +971,23 @@ class MainWindow(QMainWindow):
         if not self.current_article:
             return
         site_sels = [r["selector"] for r in self.db.get_site_rules(domain=self.current_article.domain, enabled_only=True)]
-        html_doc = build_article_html(self.current_article, self.settings, site_sels)
+        self._reader_token = secrets.token_hex(8)
+        html_doc = build_article_html(self.current_article, self.settings, site_sels, token=self._reader_token)
         preview_file = CACHE_DIR / "reader_preview.html"
         preview_file.write_text(html_doc, encoding="utf-8")
         self.reader_view.load(QUrl.fromLocalFile(str(preview_file.resolve())))
+
+    def _reader_body(self, callback) -> None:
+        """callback(html) with the text now in Reader Mode, highlights included; '' while this article is still loading there."""
+        self.reader_view.page().runJavaScript(
+            f"window.A2VR && window.A2VR.token === {json.dumps(self._reader_token)} ? window.A2VR.getCleanBodyHtml() : ''",
+            callback,
+        )
 
     def _on_cookie_blocker_toggled(self, enabled: bool) -> None:
         self.settings["cookie_blocker_enabled"] = enabled
         self.db.set_setting("cookie_blocker_enabled", enabled)
         self.net_interceptor.block_cookies = enabled
-        self.net_interceptor.block_ads = enabled
         cur_url = self.live_view.url().toString()
         if cur_url and cur_url.startswith("http"):
             self.live_view.reload()
@@ -1057,13 +1106,14 @@ class MainWindow(QMainWindow):
     def _refresh_markdown_preview(self) -> None:
         if not self.current_article:
             return
+        article = self.current_article
 
         def _cb(html_body):
-            if not self.current_article:
+            if self._shut_down or self.current_article is not article:
                 return
             md_text, _ = html_to_markdown(
-                self.current_article,
-                str(html_body or self.current_article.reader_html),
+                article,
+                str(html_body or article.reader_html),
                 self.settings,
                 flavor="obsidian",
                 download_assets=False,
@@ -1073,7 +1123,7 @@ class MainWindow(QMainWindow):
             obs_file.write_text(build_obsidian_preview_html(md_text), encoding="utf-8")
             self.md_web_view.load(QUrl.fromLocalFile(str(obs_file.resolve())))
 
-        self.reader_view.page().runJavaScript("window.A2VR ? window.A2VR.getCleanBodyHtml() : ''", _cb)
+        self._reader_body(_cb)
 
     def _switch_md_view(self, rendered: bool) -> None:
         self.btn_md_rendered.setChecked(rendered)
@@ -1120,39 +1170,63 @@ class MainWindow(QMainWindow):
     def _run_markdown_export(self, notify: bool = True, done_cb=None) -> None:
         if not self.current_article:
             return
-        article = self.current_article
+        if self._exporting:
+            self.status_bar.showMessage("An export is still running.", 4000)
+            return
+        article, history_id = self.current_article, self.current_history_id
+        self._exporting = True
+        self.status_bar.showMessage("Saving Markdown and pictures...")
 
-        def _cb(html_body):
-            try:
-                out_path, md_text, stats = export_markdown_file(
-                    article, str(html_body or article.reader_html), self.settings, flavor="obsidian"
-                )
-                self.last_export_stats = stats
+        def _saved(out_path, md_text, stats, error):
+            self._exporting = False
+            if error:
+                self._log(f"Markdown export error: {error}")
+                self.status_bar.showMessage("Markdown export failed.", 5000)
+                QMessageBox.warning(self, "Export Error", error)
+            else:
+                shown = self.current_article is article
+                if shown:
+                    self.last_export_stats = stats
                 if out_path is None:
                     self._log("Markdown export skipped (file already exists).")
+                    self.status_bar.showMessage("Markdown skipped: the file already exists.", 5000)
                 else:
-                    self.txt_md_preview.setPlainText(md_text)
-                    obs_file = CACHE_DIR / "obsidian_preview.html"
-                    obs_file.write_text(
-                        build_obsidian_preview_html(md_text, base_dir=str(out_path.parent)),
-                        encoding="utf-8",
-                    )
-                    self.md_web_view.load(QUrl.fromLocalFile(str(obs_file.resolve())))
-                    if self.current_history_id:
-                        self.db.update_history_export(self.current_history_id, md_path=str(out_path))
+                    if shown:
+                        self.txt_md_preview.setPlainText(md_text)
+                        obs_file = CACHE_DIR / "obsidian_preview.html"
+                        obs_file.write_text(
+                            build_obsidian_preview_html(md_text, base_dir=str(out_path.parent)),
+                            encoding="utf-8",
+                        )
+                        self.md_web_view.load(QUrl.fromLocalFile(str(obs_file.resolve())))
+                    if history_id:
+                        self.db.update_history_export(history_id, md_path=str(out_path))
                         self._reload_history_table()
                     self._log(f"Exported Markdown: {out_path}")
                     self.status_bar.showMessage(f"Saved Markdown: {out_path.name}", 5000)
                     if notify:
                         self._notify_export_saved("Markdown Exported", out_path)
                 self._update_report_view()
-            except Exception as exc:
-                self._log(f"Markdown export error: {exc}")
-                QMessageBox.warning(self, "Export Error", str(exc))
             if done_cb:
                 done_cb()
 
-        self.reader_view.page().runJavaScript("window.A2VR ? window.A2VR.getCleanBodyHtml() : ''", _cb)
+        def _cb(html_body):
+            if self._shut_down:
+                return
+            self._start_md_worker(article, str(html_body or article.reader_html), _saved)
+
+        self._reader_body(_cb)
+
+    def _start_md_worker(self, article: ArticleData, body_html: str, on_saved) -> QThread:
+        worker = MarkdownExportWorker(article, body_html, self.settings, self)
+        worker.finished_export.connect(on_saved)
+        self._keep_thread(worker)
+        return worker
+
+    def _keep_thread(self, worker: QThread) -> None:
+        self._old_threads.append(worker)
+        worker.finished.connect(lambda t=worker: self._old_threads.remove(t) if t in self._old_threads else None)
+        worker.start()
 
     def _export_pdf_clicked(self) -> None:
         if not self.current_article:
@@ -1160,52 +1234,140 @@ class MainWindow(QMainWindow):
             return
         self._run_pdf_export(notify=True)
 
-    def _run_pdf_export(self, notify: bool = True, done_cb=None) -> None:
-        if not self.current_article:
-            return
+    def _pdf_target(self, article: ArticleData) -> Path | None:
         out_dir = Path(str(self.settings.get("output_dir", ".")))
-        base_name = build_base_filename(self.current_article, self.settings)
         policy = str(self.settings.get("overwrite_policy", "suffix"))
-        target = resolve_output_path(out_dir, base_name, ".pdf", policy)
-        if target is None:
-            self._log("PDF export skipped (file already exists).")
-            if done_cb:
-                done_cb()
-            return
+        return resolve_output_path(out_dir, build_base_filename(article, self.settings), ".pdf", policy)
 
-        orig_theme = str(self.settings.get("reader_theme", "Warm Paper"))
-        pdf_theme_name = str(self.settings.get("pdf_theme", "Warm Paper"))
-        need_swap = orig_theme == "Dark"
-        if need_swap:
-            t = THEMES.get(pdf_theme_name, THEMES["Warm Paper"])
-            self.reader_view.page().runJavaScript(f"window.A2VR && window.A2VR.applyStyle({json.dumps({'theme': t})});")
-
+    def _pdf_layout(self) -> QPageLayout:
         cw = str(self.settings.get("reader_content_width", "M"))
         margin_mm = {"S": 24.0, "M": 16.0, "L": 10.0}.get(cw, 16.0)
-        layout = QPageLayout(
+        return QPageLayout(
             QPageSize(QPageSize.PageSizeId.A4),
             QPageLayout.Orientation.Portrait,
             QMarginsF(margin_mm, 16.0, margin_mm, 16.0),
             QPageLayout.Unit.Millimeter,
         )
 
-        def _after_pdf(data: QByteArray) -> None:
-            if need_swap:
-                orig_t = THEMES.get(orig_theme, THEMES["Dark"])
-                self.reader_view.page().runJavaScript(f"window.A2VR && window.A2VR.applyStyle({json.dumps({'theme': orig_t})});")
-            if data and len(data) > 0:
-                target.write_bytes(bytes(data))
-                if self.current_history_id:
-                    self.db.update_history_export(self.current_history_id, pdf_path=str(target))
-                    self._reload_history_table()
-                self._log(f"Exported PDF: {target}")
-                self.status_bar.showMessage(f"Saved PDF: {target.name}", 5000)
-                if notify:
-                    self._notify_export_saved("PDF Exported", target)
+    def _save_pdf(self, data, target: Path, history_id: int | None) -> str:
+        """Write the PDF. Returns '' or the reason it failed."""
+        if not data or len(data) == 0:
+            return "the PDF came out empty"
+        try:
+            target.write_bytes(bytes(data))
+        except OSError as exc:  # open in a PDF reader, folder gone, disk full
+            return str(exc)
+        if history_id:
+            self.db.update_history_export(history_id, pdf_path=str(target))
+            self._reload_history_table()
+        self._log(f"Exported PDF: {target}")
+        return ""
+
+    def _run_pdf_export(self, notify: bool = True, done_cb=None) -> None:
+        """PDF of what Reader Mode shows, highlights included."""
+        if not self.current_article:
+            return
+        history_id = self.current_history_id
+
+        def _failed(why: str) -> None:
+            self._log(f"PDF export error: {why}")
+            QMessageBox.warning(self, "Export Error", f"The PDF was not saved: {why}")
             if done_cb:
                 done_cb()
 
-        QTimer.singleShot(120 if need_swap else 10, lambda: self.reader_view.page().printToPdf(_after_pdf, layout))
+        try:
+            target = self._pdf_target(self.current_article)
+        except OSError as exc:
+            _failed(str(exc))
+            return
+        if target is None:
+            self._log("PDF export skipped (file already exists).")
+            self.status_bar.showMessage("PDF skipped: the file already exists.", 5000)
+            if done_cb:
+                done_cb()
+            return
+
+        orig_theme = str(self.settings.get("reader_theme", "Warm Paper"))
+        pdf_theme_name = str(self.settings.get("pdf_theme", "Warm Paper"))
+        need_swap = orig_theme != pdf_theme_name
+
+        def _theme(name: str) -> None:
+            t = THEMES.get(name, THEMES["Warm Paper"])
+            self.reader_view.page().runJavaScript(f"window.A2VR && window.A2VR.applyStyle({json.dumps({'theme': t})});")
+
+        if need_swap:
+            _theme(pdf_theme_name)
+
+        def _after_pdf(data: QByteArray) -> None:
+            if self._shut_down:
+                return
+            if need_swap:
+                _theme(orig_theme)
+            why = self._save_pdf(data, target, history_id)
+            if why:
+                _failed(why)
+                return
+            self.status_bar.showMessage(f"Saved PDF: {target.name}", 5000)
+            if notify:
+                self._notify_export_saved("PDF Exported", target)
+            if done_cb:
+                done_cb()
+
+        def _print() -> None:
+            if not self._shut_down:
+                self.reader_view.page().printToPdf(_after_pdf, self._pdf_layout())
+
+        QTimer.singleShot(120 if need_swap else 10, _print)
+
+    def _export_batch_pdf(self, article: ArticleData, history_id: int, done) -> None:
+        """PDF of one queue item, in a page of its own: Reader Mode stays as it is. done(state, text): 'ok', 'skipped' or 'error'."""
+        try:
+            target = self._pdf_target(article)
+            if target is None:
+                done("skipped", "PDF skipped")
+                return
+            site_sels = [r["selector"] for r in self.db.get_site_rules(domain=article.domain, enabled_only=True)]
+            look = {**self.settings, "reader_theme": str(self.settings.get("pdf_theme", "Warm Paper"))}
+            src = CACHE_DIR / "batch_pdf.html"
+            src.write_text(build_article_html(article, look, site_sels), encoding="utf-8")
+        except OSError as exc:
+            done("error", str(exc))
+            return
+        page = QWebEnginePage(self)
+        for attr in (
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
+        ):
+            page.settings().setAttribute(attr, True)
+        job = {"page": page, "ended": False, "printing": False}
+        self._batch_pdf = job
+
+        def _end(state: str, text: str) -> None:
+            if job["ended"]:
+                return
+            job["ended"] = True
+            self._batch_pdf = None
+            if self._shut_down:
+                return
+            page.deleteLater()
+            src.unlink(missing_ok=True)
+            done(state, text)
+
+        def _printed(data) -> None:
+            if job["ended"] or self._shut_down:
+                return
+            why = self._save_pdf(data, target, history_id)
+            _end("error" if why else "ok", why or target.name)
+
+        def _print() -> None:  # after the pictures; after 45 s with the ones that came
+            if not job["printing"] and not job["ended"] and not self._shut_down:
+                job["printing"] = True
+                page.printToPdf(_printed, self._pdf_layout())
+
+        page.loadFinished.connect(lambda _ok: QTimer.singleShot(200, _print))
+        QTimer.singleShot(45000, _print)
+        QTimer.singleShot(90000, lambda: _end("error", "the PDF took too long"))
+        page.load(QUrl.fromLocalFile(str(src.resolve())))
 
     def _export_both_clicked(self) -> None:
         if not self.current_article:
@@ -1248,6 +1410,11 @@ class MainWindow(QMainWindow):
         self.btn_batch_pause.setChecked(False)
         self._process_next_batch_item()
 
+    def _batch_cell(self, item: dict[str, Any], col: int, text: str) -> None:
+        cell = self.tbl_batch.item(item["row"], col)
+        if cell is not None:
+            cell.setText(text)
+
     def _toggle_batch_pause(self, paused: bool) -> None:
         self._batch_paused = paused
         if not paused and self._batch_running:
@@ -1256,6 +1423,10 @@ class MainWindow(QMainWindow):
     def _stop_batch(self) -> None:
         self._batch_running = False
         self._batch_paused = False
+        if self._batch_active is not None:
+            self._batch_active["stopped"] = True  # back to Queued as soon as its job lets go
+            if self._batch_worker is not None and self._batch_worker.isRunning():
+                self._batch_worker.requestInterruption()
         self.setWindowTitle(APP_NAME)
         self.status_bar.showMessage("Batch stopped.", 3000)
 
@@ -1277,7 +1448,7 @@ class MainWindow(QMainWindow):
             self._batch_items.append(it)
 
     def _process_next_batch_item(self) -> None:
-        if not self._batch_running or self._batch_paused:
+        if self._shut_down or not self._batch_running or self._batch_paused or self._batch_active is not None:
             return
         total = len(self._batch_items)
         done_count = sum(1 for it in self._batch_items if it["status"] in ("Done", "Error"))
@@ -1291,16 +1462,36 @@ class MainWindow(QMainWindow):
 
         pct = int((done_count / max(1, total)) * 100)
         self.setWindowTitle(f"{APP_NAME} - {pct}% Batch")
-        row = nxt["row"]
         nxt["status"] = "Fetching"
-        self.tbl_batch.item(row, 3).setText("Fetching...")
+        nxt["stopped"] = False
+        self._batch_active = nxt
+        self._batch_cell(nxt, 3, "Fetching...")
 
         dom = extract_domain(nxt["url"])
         site_sels = [r["selector"] for r in self.db.get_site_rules(domain=dom, enabled_only=True)]
         worker = BatchFetchWorker(nxt["url"], self.settings, site_sels, self)
+        fmt = nxt["format"]
+        outputs: list[str] = []
 
-        def _ok(article: ArticleData):
-            self.tbl_batch.item(row, 1).setText(article.title)
+        def _end(status: str, text: str) -> None:
+            if self._shut_down:
+                return
+            if nxt["stopped"] and status != "Done":
+                status = text = "Queued"  # Start Batch does it again
+            nxt["status"] = status
+            self._batch_cell(nxt, 3, text)
+            self._batch_cell(nxt, 4, ", ".join(outputs))
+            self._batch_active = self._batch_worker = None
+            self._reload_history_table()
+            QTimer.singleShot(150, self._process_next_batch_item)
+
+        def _ok(article: ArticleData) -> None:
+            if self._shut_down:
+                return
+            if nxt["stopped"]:
+                _end("Queued", "Queued")
+                return
+            self._batch_cell(nxt, 1, article.title)
             hid = self.db.upsert_history(
                 url=article.url,
                 canonical_url=article.canonical_url,
@@ -1313,45 +1504,47 @@ class MainWindow(QMainWindow):
                 reading_time=article.reading_time,
                 snapshot_file=article.snapshot_file,
             )
-            fmt = nxt["format"]
-            outputs: list[str] = []
-            try:
-                if fmt in ("Obsidian MD", "Both (MD + PDF)"):
-                    p, _, _ = export_markdown_file(article, article.reader_html, self.settings, flavor="obsidian")
-                    if p:
-                        outputs.append(p.name)
-                        self.db.update_history_export(hid, md_path=str(p))
-                if fmt in ("Styled PDF", "Both (MD + PDF)"):
-                    self.current_article = article
-                    self.current_history_id = hid
-                    self._render_reader_mode()
-                    def _after_pdf_batch():
-                        nxt["status"] = "Done"
-                        self.tbl_batch.item(row, 3).setText("Done")
-                        self.tbl_batch.item(row, 4).setText(", ".join(outputs) + (" + PDF" if outputs else "PDF"))
-                        self._reload_history_table()
-                        QTimer.singleShot(200, self._process_next_batch_item)
-                    QTimer.singleShot(700, lambda: self._run_pdf_export(notify=False, done_cb=_after_pdf_batch))
-                    return
-                nxt["status"] = "Done"
-                self.tbl_batch.item(row, 3).setText("Done")
-                self.tbl_batch.item(row, 4).setText(", ".join(outputs) or "Skipped")
-                self._reload_history_table()
-            except Exception as exc:
-                nxt["status"] = "Error"
-                self.tbl_batch.item(row, 3).setText(f"Error: {exc}")
-            QTimer.singleShot(150, self._process_next_batch_item)
 
-        def _err(msg: str):
-            nxt["status"] = "Error"
-            self.tbl_batch.item(row, 3).setText(f"Error: {msg[:60]}")
-            QTimer.singleShot(150, self._process_next_batch_item)
+            def _pdf_done(state: str, text: str) -> None:
+                if state == "error":
+                    _end("Error", f"Error: {text[:60]}")
+                    return
+                outputs.append(text)
+                _end("Done", "Done")
+
+            def _pdf() -> None:
+                if fmt in ("Styled PDF", "Both (MD + PDF)"):
+                    self._export_batch_pdf(article, hid, _pdf_done)
+                else:
+                    _end("Done", "Done")
+
+            def _md_done(path, _text, _stats, error) -> None:
+                if self._shut_down:
+                    return
+                if error:
+                    _end("Error", f"Error: {error[:60]}")
+                    return
+                if path is None:
+                    outputs.append("MD skipped")
+                else:
+                    outputs.append(path.name)
+                    self.db.update_history_export(hid, md_path=str(path))
+                if nxt["stopped"] and fmt == "Both (MD + PDF)":
+                    outputs.clear()
+                    _end("Queued", "Queued")
+                    return
+                _pdf()
+
+            if fmt in ("Obsidian MD", "Both (MD + PDF)"):
+                self._batch_cell(nxt, 3, "Saving...")
+                self._batch_worker = self._start_md_worker(article, article.reader_html, _md_done)
+            else:
+                _pdf()
 
         worker.finished_ok.connect(_ok)
-        worker.finished_err.connect(_err)
-        self._old_threads.append(worker)
-        worker.finished.connect(lambda t=worker: self._old_threads.remove(t) if t in self._old_threads else None)
-        worker.start()
+        worker.finished_err.connect(lambda msg: _end("Error", f"Error: {msg[:60]}"))
+        self._batch_worker = worker
+        self._keep_thread(worker)
 
     # ------------------------------------------------------------------ History
     def _reload_history_table(self) -> None:

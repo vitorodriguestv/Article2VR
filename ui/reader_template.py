@@ -1,11 +1,54 @@
 from __future__ import annotations
 import html
 import json
+import re
+import secrets
 from typing import Any
+
+from bs4 import BeautifulSoup, Comment
 
 from Article2VR.core.cookie_blocker import build_blocker_css
 from Article2VR.core.fetcher import ArticleData
 from Article2VR.core.fonts import build_all_font_face_css, get_font_css_family
+
+_DANGEROUS_TAGS = [
+    "script", "style", "iframe", "frame", "object", "embed", "applet", "link", "meta", "base", "form", "template",
+    "noscript", "foreignobject", "animate", "animatetransform", "animatemotion", "set",
+]
+_LINK_ATTRS = ("href", "src", "xlink:href", "action", "formaction", "poster", "data", "background", "cite", "ping")
+
+
+def _safe_url(url: str, picture: bool = False) -> bool:
+    low = re.sub(r"[\x00-\x20\x7f]+", "", str(url)).lower()
+    if low.startswith(("http://", "https://", "mailto:", "#")) or (picture and low.startswith("data:image/")):
+        return True
+    return ":" not in low.split("/", 1)[0] and not low.startswith(("//", "\\\\"))  # a relative address
+
+
+def sanitize_article_html(raw: str) -> str:
+    """The page's own text and pictures, without anything that runs or that reaches files on this PC."""
+    soup = BeautifulSoup(raw or "", "lxml")
+    for c in soup.find_all(string=lambda t: isinstance(t, Comment)):
+        c.extract()
+    for tag in soup.find_all(_DANGEROUS_TAGS):
+        tag.decompose()
+    for tag in soup.find_all(True):
+        for attr in list(tag.attrs):
+            low = attr.lower()
+            if low.startswith("on") or low in ("srcdoc", "srcset"):
+                del tag.attrs[attr]
+            elif low in _LINK_ATTRS and not _safe_url(tag.attrs[attr], picture=tag.name in ("img", "image")):
+                del tag.attrs[attr]
+    root = soup.body or soup
+    return "".join(str(c) for c in root.contents)
+
+
+# The reader pages are files on this PC, so the page itself forbids every script but ours and every hidden request.
+_CSP = (
+    "default-src 'none'; img-src http: https: data: file:; media-src http: https:; style-src 'unsafe-inline' https:; "
+    "font-src file: data: https:; base-uri 'none'; form-action 'none'; script-src {script}"
+)
+
 
 THEMES: dict[str, dict[str, str]] = {
     "Warm Paper": {
@@ -379,7 +422,9 @@ def build_article_html(
     article: ArticleData,
     settings: dict[str, Any],
     site_selectors: list[str] | None = None,
+    token: str = "",
 ) -> str:
+    """token: marks this page, so a question to the page can tell that the answer comes from this article."""
     font_name = str(settings.get("reader_font", "Lato"))
     text_size = int(settings.get("reader_text_size", 20))
     line_spacing = str(settings.get("reader_line_spacing", "Relaxed"))
@@ -398,7 +443,10 @@ def build_article_html(
         block_cookies=bool(settings.get("cookie_blocker_enabled", True)),
         block_junk=bool(settings.get("junk_blocker_enabled", True)),
         site_selectors=site_selectors,
-    )
+    ).replace("</", "<\\/")
+    nonce = secrets.token_urlsafe(16)
+    csp = _CSP.format(script=f"'nonce-{nonce}'")
+    body_html = sanitize_article_html(article.reader_html)
 
     kicker = html.escape((article.site_name or article.domain or "").upper())
     title = html.escape(article.title)
@@ -423,6 +471,7 @@ def build_article_html(
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{csp}">
 <title>{title}</title>
 {remote_links_html}
 <style>
@@ -584,11 +633,11 @@ mark.a2vr-hl {{
 <article id="a2vr-container">
     {header_html}
     <div id="a2vr-body">
-        {article.reader_html}
+        {body_html}
     </div>
 </article>
 
-<script>
+<script nonce="{nonce}">
 (function() {{
     const hlBtn = document.getElementById("a2vr-hl-btn");
     const bodyRoot = document.getElementById("a2vr-body");
@@ -698,6 +747,7 @@ mark.a2vr-hl {{
     }}, {{ passive: true }});
 
     window.A2VR = {{
+        token: {json.dumps(token)},
         scrollToHeading: function(id) {{
             const el = document.getElementById(id);
             if (el) el.scrollIntoView({{ behavior: "smooth", block: "start" }});
@@ -770,6 +820,9 @@ def build_obsidian_preview_html(md_text: str, base_dir: str = "") -> str:
                 return p.as_uri()
         return rel
 
+    def _link(m) -> str:
+        return f"<a href='{m.group(2)}'>{m.group(1)}</a>" if _safe_url(html.unescape(m.group(2))) else m.group(1)
+
     def _inline(s: str) -> str:
         s = html.escape(s)
         # Obsidian wikilink images: ![[attachments/...]]
@@ -787,7 +840,7 @@ def build_obsidian_preview_html(md_text: str, base_dir: str = "") -> str:
         # Links: [text](url)
         s = _re.sub(
             r"\[([^\]]+)\]\(([^)]+)\)",
-            lambda m: f"<a href='{m.group(2)}'>{m.group(1)}</a>",
+            _link,
             s,
         )
         # Obsidian highlights: ==text==
@@ -869,6 +922,7 @@ def build_obsidian_preview_html(md_text: str, base_dir: str = "") -> str:
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{_CSP.format(script="'none'")}">
 <style>
 body {{
     margin: 0; padding: 28px 36px 64px 36px;

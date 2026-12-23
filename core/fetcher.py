@@ -84,7 +84,7 @@ def clean_url(url: str, strip_tracking: bool = True) -> str:
 
 def extract_domain(url: str) -> str:
     try:
-        host = urlparse(url).netloc.lower()
+        host = urlparse(url).netloc.rsplit("@", 1)[-1].lower()  # never the "user:password@" part
         if host.startswith("www."):
             host = host[4:]
         return host

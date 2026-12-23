@@ -93,6 +93,21 @@ class FindBar(QFrame):
         super().keyPressEvent(event)
 
 
+_STILL_RUNNING: set = set()
+
+
+def stop_thread(thread, wait_ms: int = 3000) -> None:
+    """Ask a background job to stop and wait a little. One that is stuck on a slow site is let go: it keeps no window,
+    its answer is ignored, and it is not destroyed while it runs (that would crash the app)."""
+    if thread is None or not thread.isRunning():
+        return
+    thread.requestInterruption()
+    thread.blockSignals(True)
+    if not thread.wait(wait_ms):
+        thread.setParent(None)
+        _STILL_RUNNING.add(thread)
+
+
 class SmartTableWidget(QTableWidget):
     def __init__(self, columns: list[str], state_key: str, db=None, parent: QWidget | None = None) -> None:
         super().__init__(0, len(columns), parent)

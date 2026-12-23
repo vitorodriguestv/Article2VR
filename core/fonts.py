@@ -63,7 +63,9 @@ def get_installed_fonts_count() -> int:
     return count
 
 
-def download_all_fonts(progress_cb: Callable[[int, str], None] | None = None) -> tuple[int, list[str]]:
+def download_all_fonts(
+    progress_cb: Callable[[int, str], None] | None = None, cancel_check: Callable[[], bool] | None = None
+) -> tuple[int, list[str]]:
     """Downloads local .woff2/.ttf font faces into assets/fonts/ for 100% offline preview & PDF export."""
     FONTS_DIR.mkdir(parents=True, exist_ok=True)
     headers = {
@@ -77,6 +79,8 @@ def download_all_fonts(progress_cb: Callable[[int, str], None] | None = None) ->
     total = len(FONT_SPECS)
 
     for idx, (name, spec) in enumerate(FONT_SPECS.items(), start=1):
+        if cancel_check and cancel_check():
+            return ok, errors
         prefix = spec["file_prefix"]
         css_file = FONTS_DIR / f"{prefix}.css"
         if progress_cb:
@@ -91,6 +95,8 @@ def download_all_fonts(progress_cb: Callable[[int, str], None] | None = None) ->
                 ext = ".woff2" if ".woff2" in font_url else ".ttf"
                 fname = f"{prefix}_{u_idx}{ext}"
                 fpath = FONTS_DIR / fname
+                if cancel_check and cancel_check():
+                    return ok, errors
                 if not fpath.exists():
                     fr = requests.get(font_url, headers=headers, timeout=20)
                     fr.raise_for_status()
