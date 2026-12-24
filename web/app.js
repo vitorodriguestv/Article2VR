@@ -10,7 +10,7 @@ const act = (name, args) => bridge && bridge.act(name, JSON.stringify(args || {}
 const same = new Map();                                   // redraw a part only when what it shows has changed
 const changed = (key, value) => { const s = JSON.stringify(value); if (same.get(key) === s) return false; same.set(key, s); return true; };
 const reset = (...keys) => keys.forEach(k => same.delete(k));
-const typing = el => el.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !/checkbox/.test(document.activeElement.type);
+const typing = el => el.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !/checkbox|range/.test(document.activeElement.type);
 const select = (opts, value, fn, name) => h("select.in", { "aria-label":name, onchange:e => { e.target.blur(); fn(e.target.value); } },
   opts.map(o => { const [v, t] = Array.isArray(o) ? o : [o, o]; const x = h("option", { value:v }, t); if (String(v) === String(value)) x.selected = true; return x; }));
 const ask = (title, text, yes, fn, keep = "Keep") => dialog(title, h("p", text), [[keep], [yes, fn, "danger"]]);
@@ -35,7 +35,7 @@ const look = (key, value) => act("look", { key, value });
 function typePanel() {
   const s = R.style, out = h("span.num.small", s.reader_text_size + " px");
   return [h("h3", "Letters"), select(R.fonts, s.reader_font, v => look("reader_font", v), "Letters"),
-    h("h3", "Size"), h("div.line", h("input", { type:"range", min:14, max:28, value:s.reader_text_size, "aria-label":"Size", onchange:e => e.target.blur(), oninput:e => { out.textContent = e.target.value + " px"; look("reader_text_size", +e.target.value); } }), out),
+    h("h3", "Size"), h("div.line", h("input", { type:"range", min:14, max:28, value:s.reader_text_size, "aria-label":"Size", oninput:e => { out.textContent = e.target.value + " px"; look("reader_text_size", +e.target.value); } }), out),
     h("h3", "Space between lines"), seg(["Compact", "Normal", "Relaxed"], s.reader_line_spacing, v => look("reader_line_spacing", v), "Space between lines"),
     h("h3", "Width"), seg([["S", "Narrow"], ["M", "Middle"], ["L", "Wide"]], s.reader_content_width, v => look("reader_content_width", v), "Width"),
     h("h3", "Paper"), seg([["Warm Paper", "Paper"], "White", "Sepia", ["Dark", "Night"]], s.reader_theme, v => look("reader_theme", v), "Paper"),
@@ -48,7 +48,7 @@ const signIn = () => { const link = input(R ? R.url : "", { name:"Link", hint:"h
     [["Cancel"], ["Open the site", () => act("fetch", { url:link.value }), "main-b"]]); };
 const read = ctx => {
   const top = h("div"), bar2 = h("div.line"), stage = h("div.a-stage"), side = h("aside.a-type"), foot = h("div.a-status"), finder = h("div.line.a-find", { hidden:true });
-  reset("top", "load", "bar", "stage", "side", "foot"); urlSeen = null;
+  reset("top", "load", "bar", "stage", "side", "size", "foot"); urlSeen = null;
   urlBox = input("", { hint:"Paste an article link and press Enter", name:"Article link", enter:fetchNow, on:v => act("url", { url:v }) });
   const readBtn = h("div");
   let words = "";
@@ -78,7 +78,9 @@ const read = ctx => {
     const full = R.view === 0 ? R.live : has;
     if (changed("stage", [full, R.view])) { stage.classList.toggle("full", full); fill(stage, full ? null : empty(R.view === 0 ? "Paste a link to read" : "Nothing read yet", R.view === 0 ? "Article2VR takes the article out of the page and leaves the rest." : "Paste a link and press Enter.")); }
     side.hidden = R.view !== 1 || !has;
-    if (!typing(side) && changed("side", [R.style, R.toc, R.fonts])) fill(side, typePanel());
+    if (!typing(side) && changed("side", [{ ...R.style, reader_text_size:0 }, R.toc, R.fonts])) fill(side, typePanel());
+    const size = side.querySelector("input[type=range]");
+    if (size && changed("size", R.style.reader_text_size) && +size.value !== R.style.reader_text_size) { size.value = R.style.reader_text_size; size.nextElementSibling.textContent = R.style.reader_text_size + " px"; }
     fill(foot, h("span.grow.cut", S && S.status || ""), has && h("span.cut", `${R.title} (${R.words.toLocaleString("en-GB")} words, ${R.minutes} min)`));
     placeStage();
   };
@@ -130,7 +132,9 @@ const history = ctx => {
     const rows = [...H.rows];
     if (sort) rows.sort((a, b) => sort[1] * (sort[0] === "word_count" ? a[sort[0]] - b[sort[0]] : String(a[sort[0]]).localeCompare(String(b[sort[0]]))));
     const ids = rows.map(r => r.id);
+    const had = chosen.size;
     chosen.forEach(id => { if (!ids.includes(id)) chosen.delete(id); });
+    if (had > 1 && chosen.size === 1) act("hist_select", { id:[...chosen][0] });
     const pickRow = (e, r) => {
       if (e.shiftKey && anchor !== null && ids.includes(anchor)) { const a = ids.indexOf(anchor), b = ids.indexOf(r.id); chosen = new Set(ids.slice(Math.min(a, b), Math.max(a, b) + 1)); }
       else if (e.ctrlKey) { chosen.has(r.id) ? chosen.delete(r.id) : chosen.add(r.id); anchor = r.id; }
@@ -180,6 +184,7 @@ const rules = ctx => {
 const settings = ctx => {
   const box = h("div.set"); reset("set");
   const page = ctx.page(box);
+  box.addEventListener("focusout", () => setTimeout(draw));
   draw = () => {
     if (!W || typing(box) || !changed("set", W)) return;
     const v = W.values, set = (key, value) => act("set", { key, value });
