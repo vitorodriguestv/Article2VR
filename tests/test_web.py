@@ -142,6 +142,12 @@ try:
     act("zap", on=False)
 
     nav("Batch")
+    nav("Read")
+    shown("[...document.querySelectorAll('.a-url button')].some(b => b.textContent === 'Read')")
+    click("Sign in to a site")
+    w._on_escape_pressed()
+    shown("!document.querySelector('.veil')")
+    nav("Batch")
     assert not w.stage.isVisible()
     act("batch_add", text=f"{BASE}/two\n{BASE}/three", format="Obsidian MD")
     act("batch_add", text=f"{BASE}/out", format="Styled PDF")
@@ -162,6 +168,9 @@ try:
     assert js("(() => { const r = [...document.querySelectorAll('.a-hist tbody tr')].find(x => x.innerText.includes('Title /two')); r.click(); return 1; })()")
     settle()
     shown(has("History Entry Report"))
+    assert js("(() => { const r = document.querySelector('.a-hist tbody tr.on'); return !!r && r.isConnected; })()")
+    assert js("(() => { const r = document.querySelector('.a-hist tbody tr:not(.on)'); r.click(); return r.isConnected; })()"), "the row was rebuilt on a click"
+    settle()
     shot("6-history")
     act("hist", what="load", id=two["id"])
     assert w.current_article.title == "Title /two"
@@ -185,6 +194,8 @@ try:
 
     nav("Settings")
     shown(has("Where notes go"))
+    for bad in ("", "1e400", "abc"):
+        act("set", key="image_quality", value=bad)
     act("set", key="image_quality", value="300")
     act("set", key="overwrite_policy", value="skip")
     act("set", key="pdf_theme", value="nonsense")

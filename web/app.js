@@ -10,7 +10,7 @@ const act = (name, args) => bridge && bridge.act(name, JSON.stringify(args || {}
 const same = new Map();                                   // redraw a part only when what it shows has changed
 const changed = (key, value) => { const s = JSON.stringify(value); if (same.get(key) === s) return false; same.set(key, s); return true; };
 const reset = (...keys) => keys.forEach(k => same.delete(k));
-const typing = el => el.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !/checkbox|range/.test(document.activeElement.type);
+const typing = el => el.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !/checkbox/.test(document.activeElement.type);
 const select = (opts, value, fn, name) => h("select.in", { "aria-label":name, onchange:e => { e.target.blur(); fn(e.target.value); } },
   opts.map(o => { const [v, t] = Array.isArray(o) ? o : [o, o]; const x = h("option", { value:v }, t); if (String(v) === String(value)) x.selected = true; return x; }));
 const ask = (title, text, yes, fn, keep = "Keep") => dialog(title, h("p", text), [[keep], [yes, fn, "danger"]]);
@@ -35,7 +35,7 @@ const look = (key, value) => act("look", { key, value });
 function typePanel() {
   const s = R.style, out = h("span.num.small", s.reader_text_size + " px");
   return [h("h3", "Letters"), select(R.fonts, s.reader_font, v => look("reader_font", v), "Letters"),
-    h("h3", "Size"), h("div.line", h("input", { type:"range", min:14, max:28, value:s.reader_text_size, "aria-label":"Size", oninput:e => { out.textContent = e.target.value + " px"; look("reader_text_size", +e.target.value); } }), out),
+    h("h3", "Size"), h("div.line", h("input", { type:"range", min:14, max:28, value:s.reader_text_size, "aria-label":"Size", onchange:e => e.target.blur(), oninput:e => { out.textContent = e.target.value + " px"; look("reader_text_size", +e.target.value); } }), out),
     h("h3", "Space between lines"), seg(["Compact", "Normal", "Relaxed"], s.reader_line_spacing, v => look("reader_line_spacing", v), "Space between lines"),
     h("h3", "Width"), seg([["S", "Narrow"], ["M", "Middle"], ["L", "Wide"]], s.reader_content_width, v => look("reader_content_width", v), "Width"),
     h("h3", "Paper"), seg([["Warm Paper", "Paper"], "White", "Sepia", ["Dark", "Night"]], s.reader_theme, v => look("reader_theme", v), "Paper"),
@@ -48,7 +48,7 @@ const signIn = () => { const link = input(R ? R.url : "", { name:"Link", hint:"h
     [["Cancel"], ["Open the site", () => act("fetch", { url:link.value }), "main-b"]]); };
 const read = ctx => {
   const top = h("div"), bar2 = h("div.line"), stage = h("div.a-stage"), side = h("aside.a-type"), foot = h("div.a-status"), finder = h("div.line.a-find", { hidden:true });
-  reset("top", "bar", "stage", "side", "foot"); urlSeen = null;
+  reset("top", "load", "bar", "stage", "side", "foot"); urlSeen = null;
   urlBox = input("", { hint:"Paste an article link and press Enter", name:"Article link", enter:fetchNow, on:v => act("url", { url:v }) });
   const readBtn = h("div");
   let words = "";
@@ -134,19 +134,21 @@ const history = ctx => {
     const pickRow = (e, r) => {
       if (e.shiftKey && anchor !== null && ids.includes(anchor)) { const a = ids.indexOf(anchor), b = ids.indexOf(r.id); chosen = new Set(ids.slice(Math.min(a, b), Math.max(a, b) + 1)); }
       else if (e.ctrlKey) { chosen.has(r.id) ? chosen.delete(r.id) : chosen.add(r.id); anchor = r.id; }
-      else { chosen = new Set([r.id]); anchor = r.id; act("hist_select", { id:r.id }); }
-      draw();
+      else { chosen = new Set([r.id]); anchor = r.id; }
+      showReport(); draw();
     };
+    const showReport = () => { if (chosen.size === 1) act("hist_select", { id:[...chosen][0] }); };
     const go = (what, r) => act("hist", { what, id:r.id });
-    const rowMenu = (e, r) => { e.preventDefault(); if (!chosen.has(r.id)) { chosen = new Set([r.id]); draw(); }
+    const rowMenu = (e, r) => { e.preventDefault(); if (!chosen.has(r.id)) { chosen = new Set([r.id]); showReport(); draw(); }
       menu(e, [["Read the saved copy", () => go("load", r)], ["Open the live page", () => go("live", r)], r.md && ["Open the note", () => go("md", r)], r.pdf && ["Open the PDF", () => go("pdf", r)], ["Copy link", () => go("copy", r)], null, ["Delete", () => del([...chosen])]].filter(x => x !== false)); };
     const shown = cols.filter(c => c[1]).map(c => c[0]);
-    if (changed("table", [rows, shown, [...chosen], sort])) fill(out, rows.length ? h("table.tbl.a-hist", { tabindex:0, onkeydown:e => { if (e.key === "Delete" && chosen.size) del([...chosen]); if (e.key === "Enter" && chosen.size) act("hist", { what:"load", id:[...chosen][0] }); } },
+    if (changed("table", [rows, shown, sort])) fill(out, rows.length ? h("table.tbl.a-hist", { tabindex:0, onkeydown:e => { if (e.key === "Delete" && chosen.size) del([...chosen]); if (e.key === "Enter" && chosen.size) act("hist", { what:"load", id:[...chosen][0] }); } },
         h("thead", h("tr", shown.map(k => h("th", { onclick:() => { sort = sort && sort[0] === k ? [k, -sort[1]] : [k, 1]; draw(); }, oncontextmenu:e => colMenu(e, k) }, COLS.find(c => c[0] === k)[1] + (sort && sort[0] === k ? (sort[1] > 0 ? " (up)" : " (down)") : ""))))),
-        h("tbody", rows.map(r => h("tr" + (chosen.has(r.id) ? ".on" : ""), { onclick:e => pickRow(e, r), ondblclick:() => go("load", r), oncontextmenu:e => rowMenu(e, r) },
+        h("tbody", rows.map(r => h("tr", { "data-id":r.id, onclick:e => pickRow(e, r), ondblclick:() => go("load", r), oncontextmenu:e => rowMenu(e, r) },
           shown.map(k => h("td", k === "word_count" ? r[k].toLocaleString("en-GB") : String(r[k] ?? "")))))))
       : empty(search || domain ? "Nothing found" : "Nothing read yet", search || domain ? "Try a word from the title, or the site." : "Articles you read appear here."));
-    report.hidden = !chosen.size || !H.report; report.textContent = H.report;
+    out.querySelectorAll("tbody tr").forEach(tr => tr.classList.toggle("on", chosen.has(+tr.dataset.id)));
+    report.hidden = chosen.size !== 1 || !H.report; report.textContent = H.report;
   };
   findHist(); draw();
   const one = () => chosen.size ? [...chosen][0] : (toast("Choose an article first"), null);
@@ -238,6 +240,8 @@ function receive(raw) {
   else if (kind === "settings") W = m;
   else if (kind === "go") return frame && open(m.page);
   else if (kind === "toast") return toast(m.text);
+  else if (kind === "redo") reset("set");
+  else if (kind === "escape") return escape();
   else if (kind === "saved") return toastOpen(m.text, m.path);
   else if (kind === "links") { links = (links.trim() ? links.trim() + "\n" : "") + m.text; if (batch.area) batch.area.value = links; return; }
   else if (kind === "focus") {
@@ -246,6 +250,14 @@ function receive(raw) {
     return;
   }
   if (S && frame) draw();
+}
+/* Esc: first what is open over the page, then what the window does with it (stop zapping, stop loading) */
+function escape() {
+  const close = document.querySelector(".veil header button"), finder = document.querySelector(".a-find:not([hidden])");
+  if (document.querySelector(".menu")) document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles:true }));
+  else if (close) close.click();
+  else if (finder) finder.querySelector("button[aria-label=Close]").click();
+  else act("escape");
 }
 /* the kit's message has one button, "Undo": here it opens the folder */
 function toastOpen(text, path) { toast(text, () => act("reveal", { path })); const b = document.querySelector(".toast button"); if (b) b.textContent = "Open"; }

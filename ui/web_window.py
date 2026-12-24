@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QVBoxLayout, QWidget
 
 from Article2VR.core import APP_VERSION, errlog
 from Article2VR.core.exporter import sanitize_filename
+from Article2VR.core.fetcher import extract_domain
 from Article2VR.core.fonts import FONT_NAMES, get_installed_fonts_count
 from Article2VR.core.paths import APP_ROOT, LOGS_DIR, PAGES_CACHE_DIR, create_shortcuts, open_path_in_explorer
 from Article2VR.ui.main_window import MainWindow
@@ -76,7 +77,8 @@ class WebWindow(MainWindow):
         super().__init__(db, standalone)
 
         saved_sizes = {k: self.db.get_ui_state(k) for k in ("h_splitter_sizes", "history_v_splitter_sizes")}
-        self._kept_sizes = {k: v for k, v in saved_sizes.items() if v}
+        defaults = {"h_splitter_sizes": [1020, 280], "history_v_splitter_sizes": [380, 200, 180]}
+        self._kept_sizes = {k: v or defaults[k] for k, v in saved_sizes.items()}
 
         # The browser views first: they leave the classic widgets before those are hidden for good.
         self.stage = QWidget(self)
@@ -142,6 +144,15 @@ class WebWindow(MainWindow):
         self.view.setFocus()
         self._send("focus", what="find")
 
+    def _on_escape_pressed(self) -> None:
+        if self._ready:
+            self._send("escape")            # the page closes its own question, menu or find box first
+        else:
+            super()._on_escape_pressed()
+
+    def web_escape(self) -> None:
+        super()._on_escape_pressed()
+
     def _notify_export_saved(self, title: str, saved_path: Path) -> None:
         self._send("saved", text=f"{title}: {saved_path.name}", path=str(saved_path))
 
@@ -187,7 +198,8 @@ class WebWindow(MainWindow):
             hid = item.data(Qt.ItemDataRole.UserRole)
             if hid:
                 toc.append([item.text(), str(hid), item.font().bold()])
-        domain = article.domain if article else ""
+        # the same site "Bring all back" would clear: the live page's, else the article's
+        domain = extract_domain(url) if url.startswith("http") else (article.domain if article else "")
         return {
             "url": self.edit_url.text(),
             "loading": self._is_loading_live,
@@ -295,7 +307,9 @@ class WebWindow(MainWindow):
 
     # --- reading
     def web_fetch(self, url: str | None = None) -> None:
-        if url is not None and not self._is_loading_live:
+        if url is not None:
+            if self._is_loading_live:
+                self._on_fetch_clicked()            # stops the page still loading
             self.edit_url.setText(url)
             self.preview_tabs.setCurrentIndex(0)
         self._on_fetch_clicked()
@@ -490,7 +504,11 @@ class WebWindow(MainWindow):
         elif kind is str:
             value = str(value).strip()
         elif isinstance(kind[0], int):
-            value = max(kind[0], min(kind[1], int(float(value))))
+            self._send("redo")              # the box shows what was really saved
+            try:
+                value = max(kind[0], min(kind[1], int(float(value))))
+            except (ValueError, OverflowError):
+                return
         elif value not in kind:
             return
         self._save({key: value})
