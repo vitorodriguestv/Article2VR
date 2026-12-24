@@ -6,6 +6,7 @@ import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QObject
+from PySide6 import QtWebEngineWidgets  # noqa: F401  (before the application)
 from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox
 
 APPS_DIR = str(Path(__file__).resolve().parent.parent)
@@ -17,6 +18,7 @@ from Article2VR.core.db import AppDatabase
 from Article2VR.core.paths import ensure_dirs
 from Article2VR.ui.main_window import MainWindow
 from Article2VR.ui.styles import build_stylesheet
+from Article2VR.ui.web_window import WebWindow
 from Article2VR.core import errlog
 
 
@@ -61,7 +63,8 @@ def main() -> int:
     app.installEventFilter(wheel_filter)
 
     db = AppDatabase()
-    win = MainWindow(db, standalone=True)
+    # --classic: the old look (Launch_Classic.bat)
+    win = (MainWindow if "--classic" in sys.argv else WebWindow)(db, standalone=True)
     win.show()
     code = app.exec()
     # The window asked Qt to delete its web pages first and the browser profile after them: do it now, in that order.

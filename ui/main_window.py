@@ -643,8 +643,12 @@ class MainWindow(QMainWindow):
             QShortcut(QKeySequence(keys), self, slot, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
 
         add("Ctrl+F", self._open_find_bar)
-        add("Ctrl+L", lambda: (self.edit_url.setFocus(), self.edit_url.selectAll()))
+        add("Ctrl+L", self._focus_url)
         add("Escape", self._on_escape_pressed)
+
+    def _focus_url(self) -> None:
+        self.edit_url.setFocus()
+        self.edit_url.selectAll()
 
     def _active_web_view(self) -> QWebEngineView:
         idx = self.preview_tabs.currentIndex()
@@ -790,17 +794,20 @@ class MainWindow(QMainWindow):
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self.db, self.settings, self)
         if dlg.exec():
-            self.settings = self.db.get_settings()
-            self.btn_cookie_blk.blockSignals(True)
-            self.btn_cookie_blk.setChecked(bool(self.settings.get("cookie_blocker_enabled", True)))
-            self.btn_cookie_blk.blockSignals(False)
-            self.net_interceptor.block_cookies = bool(self.settings.get("cookie_blocker_enabled", True))
-            self.net_interceptor.block_ads = bool(self.settings.get("junk_blocker_enabled", True))
-            self._sync_cookies_file_to_chromium()
-            self._inject_live_zapper()
-            if self.current_article:
-                self._render_reader_mode()
-            self._log("Settings saved.")
+            self._apply_settings()
+
+    def _apply_settings(self) -> None:
+        self.settings = self.db.get_settings()
+        self.btn_cookie_blk.blockSignals(True)
+        self.btn_cookie_blk.setChecked(bool(self.settings.get("cookie_blocker_enabled", True)))
+        self.btn_cookie_blk.blockSignals(False)
+        self.net_interceptor.block_cookies = bool(self.settings.get("cookie_blocker_enabled", True))
+        self.net_interceptor.block_ads = bool(self.settings.get("junk_blocker_enabled", True))
+        self._sync_cookies_file_to_chromium()
+        self._inject_live_zapper()
+        if self.current_article:
+            self._render_reader_mode()
+        self._log("Settings saved.")
 
     def _check_clipboard_url(self) -> None:
         if not self.settings.get("clipboard_watcher", False):
