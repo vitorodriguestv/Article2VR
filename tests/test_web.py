@@ -16,6 +16,8 @@ _src = open(os.path.join(_HERE, "test_fixes.py"), encoding="utf-8").read().split
 _src = _src.replace('os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")', "pass")          # the page needs a real window
 __file__ = os.path.join(_HERE, "test_fixes.py")
 exec(compile(_src, __file__, "exec"), globals())
+# named here so the code check on GitHub knows them; they come from test_fixes.py
+TMP, H, AppDatabase, ThreadingHTTPServer, app = (globals()[n] for n in ("TMP", "H", "AppDatabase", "ThreadingHTTPServer", "app"))
 
 from PySide6.QtCore import Qt  # noqa: E402
 
