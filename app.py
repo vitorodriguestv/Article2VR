@@ -66,6 +66,8 @@ def main() -> int:
     # --classic: the old look (Launch_Classic.bat)
     win = (MainWindow if "--classic" in sys.argv else WebWindow)(db, standalone=True)
     win.show()
+    from Article2VR.ui import titleline
+    lines = titleline.start(app, win, "#ff8a1f")  # noqa: F841 - the bright line on the title bars (Kit2VR)
     code = app.exec()
     # The window asked Qt to delete its web pages first and the browser profile after them: do it now, in that order.
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
