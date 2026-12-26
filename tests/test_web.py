@@ -205,6 +205,14 @@ try:
     s = database.get_settings()
     assert s["image_quality"] == 100 and s["overwrite_policy"] == "skip" and s["pdf_theme"] != "nonsense" and "window_geometry" not in s
     shot("7-settings")
+    # a click under way keeps its button, even when the page has something new to draw
+    js("(() => { document.querySelector('.set input.in').focus(); window.b0 = [...document.querySelectorAll('.set button')][0]; return 1; })()")
+    act("set", key="overwrite_policy", value="overwrite")
+    js("(() => { b0.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true })); document.activeElement.blur(); return 1; })()")
+    settle()
+    assert js("b0.isConnected")
+    js("(() => { b0.dispatchEvent(new PointerEvent('pointerup', { bubbles:true })); return 1; })()")
+    shown("!b0.isConnected")
 
     act("theme", theme="dark")
     assert database.get_ui_state("web_theme") == "dark"

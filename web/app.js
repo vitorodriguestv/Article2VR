@@ -10,6 +10,7 @@ const act = (name, args) => bridge && bridge.act(name, JSON.stringify(args || {}
 const same = new Map();                                   // redraw a part only when what it shows has changed
 const changed = (key, value) => { const s = JSON.stringify(value); if (same.get(key) === s) return false; same.set(key, s); return true; };
 const reset = (...keys) => keys.forEach(k => same.delete(k));
+let wanted = null;
 const typing = el => el.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !/checkbox|range/.test(document.activeElement.type);
 const select = (opts, value, fn, name) => h("select.in", { "aria-label":name, onchange:e => { e.target.blur(); fn(e.target.value); } },
   opts.map(o => { const [v, t] = Array.isArray(o) ? o : [o, o]; const x = h("option", { value:v }, t); if (String(v) === String(value)) x.selected = true; return x; }));
@@ -35,7 +36,7 @@ const look = (key, value) => act("look", { key, value });
 function typePanel() {
   const s = R.style, out = h("span.num.small", s.reader_text_size + " px");
   return [h("h3", "Letters"), select(R.fonts, s.reader_font, v => look("reader_font", v), "Letters"),
-    h("h3", "Size"), h("div.line", h("input", { type:"range", min:14, max:28, value:s.reader_text_size, "aria-label":"Size", oninput:e => { out.textContent = e.target.value + " px"; look("reader_text_size", +e.target.value); } }), out),
+    h("h3", "Size"), h("div.line", h("input", { type:"range", min:14, max:28, value:s.reader_text_size, "aria-label":"Size", oninput:e => { out.textContent = e.target.value + " px"; wanted = +e.target.value; look("reader_text_size", wanted); } }), out),
     h("h3", "Space between lines"), seg(["Compact", "Normal", "Relaxed"], s.reader_line_spacing, v => look("reader_line_spacing", v), "Space between lines"),
     h("h3", "Width"), seg([["S", "Narrow"], ["M", "Middle"], ["L", "Wide"]], s.reader_content_width, v => look("reader_content_width", v), "Width"),
     h("h3", "Paper"), seg([["Warm Paper", "Paper"], "White", "Sepia", ["Dark", "Night"]], s.reader_theme, v => look("reader_theme", v), "Paper"),
@@ -80,7 +81,8 @@ const read = ctx => {
     side.hidden = R.view !== 1 || !has;
     if (!typing(side) && changed("side", [{ ...R.style, reader_text_size:0 }, R.toc, R.fonts])) fill(side, typePanel());
     const size = side.querySelector("input[type=range]");
-    if (size && changed("size", R.style.reader_text_size) && +size.value !== R.style.reader_text_size) { size.value = R.style.reader_text_size; size.nextElementSibling.textContent = R.style.reader_text_size + " px"; }
+    if (wanted === R.style.reader_text_size) wanted = null;  // older answers do not pull the slider back
+    if (size && wanted === null && changed("size", R.style.reader_text_size) && +size.value !== R.style.reader_text_size) { size.value = R.style.reader_text_size; size.nextElementSibling.textContent = R.style.reader_text_size + " px"; }
     fill(foot, h("span.grow.cut", S && S.status || ""), has && h("span.cut", `${R.title} (${R.words.toLocaleString("en-GB")} words, ${R.minutes} min)`));
     placeStage();
   };
@@ -184,9 +186,11 @@ const rules = ctx => {
 const settings = ctx => {
   const box = h("div.set"); reset("set");
   const page = ctx.page(box);
-  box.addEventListener("focusout", () => setTimeout(draw));
+  let down = false;                                        // a click that is under way: its button must not be drawn again
+  box.addEventListener("pointerdown", () => { down = true; const up = () => { if (down) { down = false; setTimeout(draw); } }; for (const k of ["pointerup", "pointercancel"]) addEventListener(k, up, { once:true }); });
+  box.addEventListener("focusout", () => { if (!down) setTimeout(draw); });
   draw = () => {
-    if (!W || typing(box) || !changed("set", W)) return;
+    if (!W || down || typing(box) || !changed("set", W)) return;
     const v = W.values, set = (key, value) => act("set", { key, value });
     const onoff = (key, label, hint) => h("div.f", h("span", label), sw("", v[key], on => set(key, on), label), hint && h("span.hint", hint));
     const text = (key, label, hint, o = {}) => { const e = input(v[key], { name:label, rows:o.rows, type:o.type, hint:o.hint }); e.addEventListener("change", () => set(key, e.value)); return field(label, e, hint); };
